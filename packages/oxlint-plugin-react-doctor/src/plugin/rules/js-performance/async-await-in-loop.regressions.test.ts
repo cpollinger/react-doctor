@@ -3,6 +3,89 @@ import { runRule } from "../../../test-utils/run-rule.js";
 import { asyncAwaitInLoop } from "./async-await-in-loop.js";
 
 describe("js-performance/async-await-in-loop — regressions", () => {
+  it("recognizes a response cursor carried through URLSearchParams", () => {
+    const result = runRule(
+      asyncAwaitInLoop,
+      `async function fetchPages(api) {
+        let cursor;
+        for (let page = 0; page < 10; page++) {
+          const params = new URLSearchParams({ size: "1000" });
+          if (cursor) params.set("pageToken", cursor);
+          const response = await api(\`https://example.test/?\${params}\`);
+          cursor = response.nextPageToken;
+          if (!cursor) return;
+        }
+      }`,
+    );
+    expect(result.parseErrors).toEqual([]);
+    expect(result.diagnostics).toEqual([]);
+  });
+
+  it.each([
+    ["independent cursor", `cursor = "fixed";`],
+    ["cursor reset", `cursor = response.nextPageToken; cursor = "fixed";`],
+    ["query overwritten", `params.set("pageToken", "fixed"); cursor = response.nextPageToken;`],
+    ["response overwritten", `response.nextPageToken = "fixed"; cursor = response.nextPageToken;`],
+    ["another asynchronous operation", `await api("other"); cursor = response.nextPageToken;`],
+  ])("still flags an independent or unproven URLSearchParams loop: %s", (_label, update) => {
+    const result = runRule(
+      asyncAwaitInLoop,
+      `async function fetchPages(api) {
+        let cursor;
+        for (let page = 0; page < 10; page++) {
+          const params = new URLSearchParams({ size: "1000" });
+          if (cursor) params.set("pageToken", cursor);
+          const response = await api(\`https://example.test/?\${params}\`);
+          ${update}
+          if (!cursor) return;
+        }
+      }`,
+    );
+    expect(result.parseErrors).toEqual([]);
+    expect(result.diagnostics.length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    `const URLSearchParams = class { set() {} };`,
+    `URLSearchParams.prototype.set = () => {};`,
+  ])("does not trust a replaced URLSearchParams implementation", (setup) => {
+    const result = runRule(
+      asyncAwaitInLoop,
+      `${setup}
+       async function fetchPages(api) {
+        let cursor;
+        for (let page = 0; page < 10; page++) {
+          const params = new URLSearchParams({ size: "1000" });
+          if (cursor) params.set("pageToken", cursor);
+          const response = await api(\`https://example.test/?\${params}\`);
+          cursor = response.nextPageToken;
+          if (!cursor) return;
+        }
+      }`,
+    );
+    expect(result.parseErrors).toEqual([]);
+    expect(result.diagnostics.length).toBeGreaterThan(0);
+  });
+
+  it("does not assume a cursor is stable when an external closure can reset it", () => {
+    const result = runRule(
+      asyncAwaitInLoop,
+      `async function fetchPages(api) {
+      let cursor;
+      function reset() { cursor = "fixed"; }
+      for (let page = 0; page < 10; page++) {
+        const params = new URLSearchParams();
+        if (cursor) params.set("cursor", cursor);
+        const response = await api(\`https://example.test/?\${params}\`);
+        reset();
+        cursor = response.next;
+        if (!cursor) return;
+      }
+    }`,
+    );
+    expect(result.parseErrors).toEqual([]);
+    expect(result.diagnostics.length).toBeGreaterThan(0);
+  });
   it("flags an independent visible helper even when it is named query", () => {
     const result = runRule(
       asyncAwaitInLoop,

@@ -16,13 +16,17 @@ import {
   resolveStaticLocalCallFunction,
 } from "../../utils/get-order-independent-local-function.js";
 import { getStaticPropertyKeyName } from "../../utils/get-static-property-key-name.js";
-import { hasPossibleStaticMemberCallWrite } from "../../utils/has-static-property-write-before.js";
+import {
+  hasPossibleStaticMemberCallWrite,
+  hasPossibleStaticPropertyMutationOrEscapeBefore,
+} from "../../utils/has-static-property-write-before.js";
 import { isAstDescendant } from "../../utils/is-ast-descendant.js";
 import { isAwaitingImportedHostYield } from "../../utils/is-awaiting-imported-host-yield.js";
 import { isFunctionLike } from "../../utils/is-function-like.js";
 import { isLocalPromiseCollector } from "../../utils/is-local-promise-collector.js";
 import { isInlineFunctionExpression } from "../../utils/is-inline-function-expression.js";
 import { isNodeOfType } from "../../utils/is-node-of-type.js";
+import { isProvenUnmodifiedGlobalNamespaceReference } from "../../utils/is-proven-unmodified-global-namespace-reference.js";
 import { isTestLibraryImportSource } from "../../utils/is-test-library-import-source.js";
 import { nodeDominatesNode } from "../../utils/node-dominates-node.js";
 import { resolveExpressionKey } from "../../utils/resolve-expression-key.js";
@@ -893,6 +897,149 @@ const hasLoopCarriedDependency = (block: EsTreeNode): boolean => {
   return false;
 };
 
+// A common pagination shape passes the previous response's cursor through a
+// freshly allocated URLSearchParams before interpolating it into the request.
+// Recognize only a closed, ordered chain; arbitrary mutations or escapes are
+// not evidence that parallelizing the requests would change their inputs.
+const hasSearchParamsCursorDependency = (loop: EsTreeNode, context: RuleContext): boolean => {
+  const block = getLoopBody(loop);
+  if (!isNodeOfType(block, "BlockStatement")) return false;
+  const statements = block.body;
+  const scopes = context.scopes;
+  for (let i = 0; i + 3 < statements.length; i++) {
+    const declaration = statements[i];
+    if (
+      !isNodeOfType(declaration, "VariableDeclaration") ||
+      declaration.kind !== "const" ||
+      declaration.declarations.length !== 1
+    )
+      continue;
+    const variable = declaration.declarations[0];
+    if (
+      !isNodeOfType(variable.id, "Identifier") ||
+      !isNodeOfType(variable.init, "NewExpression") ||
+      !isNodeOfType(variable.init.callee, "Identifier") ||
+      variable.init.callee.name !== "URLSearchParams" ||
+      !isProvenUnmodifiedGlobalNamespaceReference(
+        variable.init.callee,
+        "URLSearchParams",
+        scopes,
+        undefined,
+        true,
+      )
+    )
+      continue;
+    const params = scopes.symbolFor(variable.id);
+    const conditional = statements[i + 1];
+    if (
+      !params ||
+      !isNodeOfType(conditional, "IfStatement") ||
+      conditional.alternate ||
+      !isNodeOfType(conditional.test, "Identifier") ||
+      !isNodeOfType(conditional.consequent, "ExpressionStatement")
+    )
+      continue;
+    const cursor = scopes.symbolFor(conditional.test);
+    const set = conditional.consequent.expression;
+    if (
+      !cursor ||
+      isAstDescendant(cursor.declarationNode, loop) ||
+      !isNodeOfType(set, "CallExpression") ||
+      !isNodeOfType(set.callee, "MemberExpression") ||
+      set.callee.computed ||
+      !isNodeOfType(set.callee.object, "Identifier") ||
+      scopes.symbolFor(set.callee.object) !== params ||
+      !isNodeOfType(set.callee.property, "Identifier") ||
+      set.callee.property.name !== "set" ||
+      set.arguments.length !== 2 ||
+      !isNodeOfType(set.arguments[0], "Literal") ||
+      typeof set.arguments[0].value !== "string" ||
+      !isNodeOfType(set.arguments[1], "Identifier") ||
+      scopes.symbolFor(set.arguments[1]) !== cursor
+    )
+      continue;
+    const awaitedDeclaration = statements[i + 2];
+    if (
+      !isNodeOfType(awaitedDeclaration, "VariableDeclaration") ||
+      awaitedDeclaration.kind !== "const" ||
+      awaitedDeclaration.declarations.length !== 1
+    )
+      continue;
+    const result = awaitedDeclaration.declarations[0];
+    if (
+      !isNodeOfType(result.id, "Identifier") ||
+      !isNodeOfType(result.init, "AwaitExpression") ||
+      !isNodeOfType(result.init.argument, "CallExpression") ||
+      result.init.argument.arguments.length !== 1 ||
+      !isNodeOfType(result.init.argument.arguments[0], "TemplateLiteral")
+    )
+      continue;
+    const template = result.init.argument.arguments[0];
+    if (
+      template.expressions.length !== 1 ||
+      !isNodeOfType(template.expressions[0], "Identifier") ||
+      scopes.symbolFor(template.expressions[0]) !== params
+    )
+      continue;
+    const response = scopes.symbolFor(result.id);
+    const receiver = set.callee.object;
+    if (
+      !response ||
+      params.references.some(
+        (ref) =>
+          !isAstDescendant(ref.identifier, receiver) && !isAstDescendant(ref.identifier, template),
+      ) ||
+      response.references.some((ref) => ref.flag !== "read")
+    )
+      continue;
+    for (let j = i + 3; j + 1 < statements.length; j++) {
+      const update = statements[j];
+      const exit = statements[j + 1];
+      if (
+        !isNodeOfType(update, "ExpressionStatement") ||
+        !isNodeOfType(update.expression, "AssignmentExpression") ||
+        update.expression.operator !== "=" ||
+        !isNodeOfType(update.expression.left, "Identifier") ||
+        scopes.symbolFor(update.expression.left) !== cursor ||
+        !isNodeOfType(update.expression.right, "MemberExpression") ||
+        update.expression.right.computed ||
+        !isNodeOfType(update.expression.right.object, "Identifier") ||
+        scopes.symbolFor(update.expression.right.object) !== response ||
+        !isNodeOfType(update.expression.right.property, "Identifier") ||
+        hasPossibleStaticPropertyMutationOrEscapeBefore(
+          update.expression.right.object,
+          update.expression.right.property.name,
+          update.expression.right,
+          scopes,
+        ) ||
+        !isNodeOfType(exit, "IfStatement") ||
+        exit.alternate ||
+        !isNodeOfType(exit.test, "UnaryExpression") ||
+        exit.test.operator !== "!" ||
+        !isNodeOfType(exit.test.argument, "Identifier") ||
+        scopes.symbolFor(exit.test.argument) !== cursor ||
+        !isNodeOfType(exit.consequent, "ReturnStatement")
+      )
+        continue;
+      const target = update.expression.left;
+      if (cursor.references.some((ref) => ref.flag !== "read" && ref.identifier !== target))
+        continue;
+      let unsafe = false;
+      walkAst(block, (child) => {
+        if (child !== block && (isFunctionLike(child) || LOOP_STATEMENT_TYPES.has(child.type)))
+          return false;
+        if (
+          (isNodeOfType(child, "AwaitExpression") && child !== result.init) ||
+          isNodeOfType(child, "ContinueStatement")
+        )
+          unsafe = true;
+      });
+      if (!unsafe) return true;
+    }
+  }
+  return false;
+};
+
 const NESTED_LOOP_OR_SWITCH_TYPES: ReadonlySet<string> = new Set([
   ...LOOP_TYPES,
   "SwitchStatement",
@@ -1505,6 +1652,7 @@ export const asyncAwaitInLoop = defineRule({
         return;
       }
       if (hasLoopCarriedDependency(loopBody)) return;
+      if (hasSearchParamsCursorDependency(loopNode, context)) return;
       if (loopBodyHasAwaitDependentEarlyExit(loopBody, getLoopLabelName(loopNode))) return;
       if (isLoopInsideWorkerPoolFunction(loopNode)) return;
       const firstAwait = findFirstAwaitOutsideNestedFunctions(
