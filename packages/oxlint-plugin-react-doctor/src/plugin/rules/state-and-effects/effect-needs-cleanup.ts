@@ -19,7 +19,10 @@ import { hasViteDefaultCallSourceProof } from "../../utils/read-vite-default-cal
 import { flattenLogicalAndChain } from "../../utils/flatten-logical-and-chain.js";
 import { areNodesInMutuallyExclusiveBranches } from "../../utils/are-nodes-in-mutually-exclusive-branches.js";
 import { getDirectConstInitializer } from "../../utils/get-direct-const-initializer.js";
-import { isProvenUnmodifiedGlobalNamespaceReference } from "../../utils/is-proven-unmodified-global-namespace-reference.js";
+import {
+  isGlobalNamespaceUnmodified,
+  isProvenUnmodifiedGlobalNamespaceReference,
+} from "../../utils/is-proven-unmodified-global-namespace-reference.js";
 import { isProvenGlobalObjectReference } from "../../utils/is-proven-global-namespace-reference.js";
 import {
   hasClosedLocalCallableListenerRegistration,
@@ -5209,6 +5212,7 @@ const isDeferredHelperInvocationProtectedByEffectLifecycleGuard = (
   invocationCall: EsTreeNode,
   cleanupReturns: ReadonlyArray<EsTreeNode>,
   context: RuleContext,
+  ownedTimerUsage?: SubscribeLikeUsage,
 ): boolean => {
   const invocationOwnerRoot = findTransparentExpressionRoot(invocationOwner);
   const directInvocation =
@@ -5216,18 +5220,35 @@ const isDeferredHelperInvocationProtectedByEffectLifecycleGuard = (
     invocationOwnerRoot.parent.callee === invocationOwnerRoot
       ? invocationOwnerRoot.parent
       : findSingleDirectInvocation(invocationOwner, callback, context);
+  const isOwnedTimerCallback = Boolean(
+    ownedTimerUsage &&
+    ownedTimerUsage.registrationVerbName === "setTimeout" &&
+    isNodeOfType(ownedTimerUsage.node, "CallExpression") &&
+    isNodeOfType(ownedTimerUsage.node.callee, "Identifier") &&
+    isProvenUnmodifiedGlobalNamespaceReference(
+      ownedTimerUsage.node.callee,
+      "setTimeout",
+      context.scopes,
+      undefined,
+      true,
+    ) &&
+    isGlobalNamespaceUnmodified("clearTimeout", context.scopes) &&
+    isTimerCallbackForSameHandle(invocationOwner, ownedTimerUsage, [ownedTimerUsage], context) &&
+    cleanupReturnsExhaustivelyReleaseUsage(cleanupReturns, ownedTimerUsage, context),
+  );
   if (
     !isFunctionLike(invocationOwner) ||
     !invocationOwner.async ||
     invocationOwner.generator ||
-    !directInvocation ||
-    findEnclosingFunction(directInvocation) !== callback ||
-    !collectEffectInvokedFunctions(callback, context.scopes).has(invocationOwner) ||
-    !doMatchingNodesCoverEveryPathAfterUsage(directInvocation, cleanupReturns, context)
+    (!isOwnedTimerCallback &&
+      (!directInvocation ||
+        findEnclosingFunction(directInvocation) !== callback ||
+        !collectEffectInvokedFunctions(callback, context.scopes).has(invocationOwner) ||
+        !doMatchingNodesCoverEveryPathAfterUsage(directInvocation, cleanupReturns, context)))
   ) {
     return false;
   }
-  let invocationAncestor = directInvocation.parent;
+  let invocationAncestor = directInvocation?.parent;
   while (invocationAncestor && invocationAncestor !== callback) {
     if (
       isNodeOfType(invocationAncestor, "ForStatement") ||
@@ -7018,6 +7039,7 @@ const hasEffectOwnedNestedTimerCleanup = (
         invocationCall,
         cleanupReturns,
         context,
+        usage,
       );
     }
     if (isTimerCallbackForSameHandle(invocationOwner, usage, allUsages, context)) {
